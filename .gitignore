@@ -1,0 +1,10 @@
+# Never commit secrets or backups
+*.json
+*.gpg
+*.html
+backup-password
+telegram-chat-id
+telegram-bot-token
+config
+*session*/
+*.log

@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Daily Proton Pass backup.
+# Writes an encrypted copy of every vault to ~/backups/proton-pass/<date>/:
+#   proton-pass-archive.html  Proton's own offline archive (open in any browser, enter the backup password)
+#   items.json.gpg            full item data as JSON, for importing elsewhere
+#                             (decrypt: gpg -d items.json.gpg > items.json)
+# Config and secrets: ~/.config/proton-pass-backup/ (all mode 600/700). Optional settings in its
+# `config` file (KEY=value lines): OUT_ROOT, KEEP_DAYS, PAT_NAME, DRIVE_COPY_LOG. See README.
+set -Eeuo pipefail
+umask 077
+
+CFG="$HOME/.config/proton-pass-backup"
+OUT_ROOT="$HOME/backups/proton-pass"
+CLI="$HOME/.local/bin/pass-cli"
+KEEP_DAYS=14
+RENEW_WHEN_DAYS_LEFT=60
+PAT_NAME="proton-pass-backup"   # name of the read-only personal access token in Proton
+DRIVE_COPY_LOG=""               # optional: log of an off-site copy job that appends "OK <date>" (see README)
+# Settings are read as plain KEY=value pairs (the file is never executed).
+if [[ -f "$CFG/config" ]]; then
+  while IFS='=' read -r k v; do
+    v=${v%$'\r'}                                  # tolerate Windows line endings
+    [[ $v =~ ^\"(.*)\"$ || $v =~ ^\'(.*)\'$ ]] && v=${BASH_REMATCH[1]}   # and quoted values
+    case "$k" in
+      OUT_ROOT|KEEP_DAYS|PAT_NAME|DRIVE_COPY_LOG) printf -v "$k" '%s' "${v/#\~/$HOME}" ;;
+    esac
+  done < <(grep -E '^[A-Z_]+=' "$CFG/config")
+fi
+[[ $KEEP_DAYS =~ ^[0-9]+$ ]] || { echo "KEEP_DAYS must be a number" >&2; exit 1; }
+TG_TOKEN_FILE="$CFG/telegram-bot-token"
+TG_CHAT=$(cat "$CFG/telegram-chat-id" 2>/dev/null || true)
+LOG="$CFG/backup.log"
+
+export PROTON_PASS_KEY_PROVIDER=fs
+WARNINGS=()
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" >&2; }
+
+notify() {
+  local token
+  token=$(cat "$TG_TOKEN_FILE" 2>/dev/null || true)
+  [[ -n "$token" && -n "$TG_CHAT" ]] || { log "Telegram not set up, alert only in this log: $1"; return 0; }
+  # URL (with the bot token) goes in via stdin config, so it never shows in the process list.
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" | curl -fsS -m 20 -K - \
+    --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" >/dev/null || log "telegram send failed"
+}
+
+on_error() {
+  log "FAILED at line $1: $2"
+  # Only the top-level shell alerts; subshells (pipelines) just fail upward.
+  (( BASH_SUBSHELL == 0 )) || exit 1
+  notify "❌ Proton Pass backup FAILED on $(hostname) ($(date -u +%F)). Step: $2. Log: $LOG"
+  rm -rf "${tmp:-/nonexistent}"
+  exit 1
+}
+trap 'on_error $LINENO "$BASH_COMMAND"' ERR
+
+admin() { PROTON_PASS_SESSION_DIR="$CFG/admin-session" "$CLI" "$@"; }
+patcli() { PROTON_PASS_SESSION_DIR="$CFG/pat-session" "$CLI" "$@"; }
+
+# --- 1. Maintenance with the signed-in account session (non-fatal) ---------
+maintenance() {
+  if ! admin pat list --output json > "$CFG/.patlist.json" 2>>"$LOG"; then
+    WARNINGS+=("Your Proton sign-in on the server has ended, so the token can't be renewed or given new vaults. Backups keep working until the token expires. Sign in again (README, step 4).")
+    return 0
+  fi
+  local exp days_left
+  exp=$(jq -r --arg n "$PAT_NAME" '.[] | select(.name==$n) | .expire_time' "$CFG/.patlist.json")
+  rm -f "$CFG/.patlist.json"
+  if [[ -z "$exp" ]]; then
+    WARNINGS+=("The backup token '$PAT_NAME' no longer exists in Proton.")
+    return 0
+  fi
+  days_left=$(( (exp - $(date +%s)) / 86400 ))
+  if (( days_left < RENEW_WHEN_DAYS_LEFT )); then
+    log "token expires in ${days_left}d, renewing"
+    if admin pat renew --personal-access-token-name "$PAT_NAME" --expiration 1y --output json > "$CFG/pat.new.json" 2>>"$LOG" \
+       && jq -e '.env_var | startswith("pst_")' "$CFG/pat.new.json" >/dev/null; then
+      mv "$CFG/pat.new.json" "$CFG/pat.json"
+      rm -rf "$CFG/pat-session"
+      log "token renewed"
+    else
+      rm -f "$CFG/pat.new.json"
+      WARNINGS+=("Renewing the backup token failed (${days_left} days left).")
+    fi
+  fi
+  # Give the token read access to any vault it can't see yet.
+  local all granted
+  all=$(admin vault list --output json 2>>"$LOG" | jq -r '.vaults[].name') || return 0
+  granted=$(admin pat access list-access --personal-access-token-name "$PAT_NAME" --output json 2>>"$LOG" \
+            | jq -r '.. | objects | .vault_name? // .name? // empty' 2>/dev/null || true)
+  while IFS= read -r v; do
+    [[ -z "$v" ]] && continue
+    grep -qxF -- "$v" <<<"$granted" && continue
+    if admin pat access grant --personal-access-token-name "$PAT_NAME" --vault-name "$v" --role viewer >>"$LOG" 2>&1; then
+      log "granted token access to vault: $v"
+    fi
+  done <<<"$all"
+}
+
+# --- Optional: check that last night's off-site copy succeeded --------------
+# Set DRIVE_COPY_LOG in the config to the log of a job that appends "OK <date>" on success (README).
+check_drive_copy() {
+  [[ -n "$DRIVE_COPY_LOG" ]] || return 0
+  local yday; yday=$(date -u -d yesterday +%F)
+  # Not armed until the job has written its first OK line (avoids a false alarm right after setup).
+  [[ -r "$DRIVE_COPY_LOG" ]] && grep -q '^OK ' "$DRIVE_COPY_LOG" || return 0
+  grep -qx "OK $yday" "$DRIVE_COPY_LOG" && return 0
+  WARNINGS+=("Last night's off-site copy did not succeed. See $DRIVE_COPY_LOG.")
+}
+
+# --- 2. Export with the token -------------------------------------------------
+login_pat() {
+  if ! patcli vault list --output json >/dev/null 2>&1; then
+    rm -rf "$CFG/pat-session"; mkdir -p "$CFG/pat-session"
+    PROTON_PASS_PERSONAL_ACCESS_TOKEN=$(jq -r .env_var "$CFG/pat.json") patcli login >>"$LOG" 2>&1
+  fi
+}
+
+main() {
+  mkdir -p "$OUT_ROOT" "$CFG/pat-session"
+  log "start"
+  maintenance || true
+  check_drive_copy || true
+  login_pat
+
+  local day tmp final
+  day=$(date -u +%F)
+  final="$OUT_ROOT/$day"
+  tmp="$OUT_ROOT/.incoming-$day"
+  rm -rf "$tmp"; mkdir -p "$tmp"
+
+  local log_start; log_start=$(wc -l < "$LOG")
+  BKPW=$(cat "$CFG/backup-password") patcli export archive --include-attachments --encrypt \
+    --password-env BKPW -o "$tmp/proton-pass-archive.html" >>"$LOG" 2>&1
+  local n_archive
+  # Item count reported by this run's export (not an older run's); empty if pass-cli didn't print one.
+  n_archive=$(tail -n +"$((log_start + 1))" "$LOG" | grep -oP 'Collected \K[0-9]+' | tail -1 || true)
+
+  # Full JSON (plaintext only ever in the pipe), encrypted with the same password.
+  local vaults n_json=0
+  vaults=$(patcli vault list --output json | jq -r '.vaults[].name')
+  {
+    echo '{"exported_at":"'"$(date -u +%FT%TZ)"'","vaults":['
+    local first_v=1
+    while IFS= read -r v; do
+      [[ $first_v == 1 ]] || echo ','; first_v=0
+      printf '{"name":%s,"items":[' "$(jq -Rn --arg v "$v" '$v')"
+      local first_i=1
+      while read -r s i; do
+        [[ $first_i == 1 ]] || echo ','; first_i=0
+        patcli item view --share-id="$s" --item-id="$i" --output json
+      done < <(patcli item list --vault-name "$v" --output json | jq -r '.items[] | "\(.share_id) \(.id)"')
+      echo ']}'
+    done <<<"$vaults"
+    echo ']}'
+  } | jq -c . \
+    | gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$CFG/backup-password" \
+          --symmetric --cipher-algo AES256 -o "$tmp/items.json.gpg"
+  # Prove the file decrypts with the backup password, and count what's inside.
+  n_json=$(gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$CFG/backup-password" \
+             -d "$tmp/items.json.gpg" | jq '[.vaults[].items[]] | length')
+
+  # Sanity checks.
+  [[ -s "$tmp/proton-pass-archive.html" && -s "$tmp/items.json.gpg" ]]
+  if (( n_json == 0 )); then on_error "$LINENO" "export contained 0 items"; exit 1; fi
+  if [[ -z "$n_archive" ]]; then
+    WARNINGS+=("Couldn't read the archive's item count from pass-cli's output; JSON has $n_json items.")
+  elif [[ "$n_json" != "$n_archive" ]]; then
+    WARNINGS+=("Item counts differ: archive $n_archive, JSON $n_json.")
+  fi
+  local prev
+  prev=$(cat "$CFG/last-count" 2>/dev/null || echo 0)
+  if (( prev > 0 && n_json * 10 < prev * 8 )); then
+    WARNINGS+=("Item count dropped from $prev to $n_json (>20%). If you didn't delete those, check Proton. Older backups are kept.")
+  fi
+  echo "$n_json" > "$CFG/last-count"
+
+  rm -rf "$final"; mv "$tmp" "$final"
+  ln -sfn "$day" "$OUT_ROOT/latest"
+  find "$OUT_ROOT" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' -mtime +"$KEEP_DAYS" -exec rm -rf {} +
+  date -u +%FT%TZ > "$CFG/last-success"
+  log "ok: $n_json items -> $final"
+
+  if (( ${#WARNINGS[@]} )); then
+    notify "⚠️ Proton Pass backup ran ($n_json items) but needs attention:
+$(printf -- '- %s\n' "${WARNINGS[@]}")"
+  fi
+}
+
+main "$@"
